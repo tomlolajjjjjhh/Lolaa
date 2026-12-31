@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <!--
 REGRA OBRIGATÓRIA PARA QUALQUER IA OU PESSOA QUE ALTERAR ESTE JOGO:
-Toda alteração DEVE funcionar no modo online (PeerJS).
+Toda alteração DEVE funcionar no modo online (PeerJS, com retransmissão MQTT de reserva).
 1. Todo poder, animação, item ou mudança no mapa que um jogador faz precisa ser enviado em sala.presence({...}).
 2. desenharOutros() (ou a função do poder) precisa receber o dado e mostrar o mesmo efeito para os outros.
 3. Dano e destruição precisam valer para todos os jogadores, sem repetir o mesmo evento (use contador n).
@@ -62,7 +62,7 @@ button{font:700 17px system-ui;padding:12px 30px;border:0;border-radius:8px;back
 <h2>Cidade Hunter</h2><p>Explore o mapa e use os poderes.</p><p><b>PC:</b> WASD, mouse, F bate.</p>
 <button id="criar">Criar sala</button>
 <p><input id="codigo" inputmode="numeric" maxlength="5" placeholder="Código" style="font:700 18px system-ui;width:100px;padding:10px;text-align:center;user-select:text;-webkit-user-select:text"> <button id="entrar">Entrar</button></p>
-<p id="status" style="font-weight:700">Versão 53</p>
+<p id="status" style="font-weight:700">Versão 54</p>
 <button id="jogar">Jogar sozinho</button>
 </div></div>
 <div id="fim"><div><h2>Você zerou o jogo!</h2><p>Toddy mandou a Thamy para as sombras e salvou todo mundo!</p><button id="fase2">Próxima fase: a casa do Toddy</button> <button id="denovo">Jogar de novo</button></div></div>
@@ -80,6 +80,7 @@ if(!O.clear)O.clear=function(){while(this.children.length)this.remove(this.child
 if(!Q.invert)Q.invert=Q.inverse}</script>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>var armaOn=false,armaduraMalha=null,bicho=null;</script>
 <script>
 const M=400; // metade do mapa
@@ -856,53 +857,112 @@ let salaCodigo='',sala=null,dono=false,entrei=0,ultimoSnap=null;
 const outros=new Map(),golpesNovos=[];
 const num=v=>Number.isFinite(v);
 function corDe(id){let h=0;for(const c of id)h=(h*31+c.charCodeAt(0))%360;return new THREE.Color().setHSL(h/360,.75,.5)}
-// conexão direta entre os celulares (PeerJS). Quem cria a sala repassa os dados de todos.
+// online: tenta a conexão direta (PeerJS); se a rede bloquear (comum no 4G/5G), passa por um
+// servidor de retransmissão (MQTT). Quem cria a sala repassa os dados de todos nos dois caminhos.
+const SERVIDORES=window.SERVIDORES||['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt'];
 function criarSala(codigo,souDono,status,pronto){
-  if(!window.Peer){status('Sem internet: não carregou a parte online.');return}
-  const PRE='inimigo-branco-jogo-';
-  const peer=souDono?new Peer(PRE+codigo):new Peer();
-  const dados=new Map(),conexoes=new Set();
-  let meu={},meuId=null,lista=[],ultimo=0,seq=0;
+  if(!window.Peer&&!window.mqtt){status('Erro: sem internet, não carregou a parte online.');return()=>{}}
+  const PRE='inimigo-branco-jogo-',TOPO='cidadehunter-sala/'+codigo+'/';
+  const dados=new Map(),conexoes=new Set(),redes=[],tempos=[];
+  let meu={},meuId=null,lista=[],ultimo=0,seq=0,peer=null,modo='',feito=false,fim=false,ouvido=0;
   const velho=(id,p)=>{const d=dados.get(id);return d&&p&&p.sq<d.p.sq};
   const montar=()=>{lista=[...dados].map(([id,d])=>({peer:id,sameTab:id===meuId,kind:'viewer',presence:d.p}))};
-  const limpar=()=>{for(const [id,d] of dados)if(id!==meuId&&Date.now()-d.em>4000)dados.delete(id)};
+  const limpar=()=>{for(const [id,d] of dados)if(id!==meuId&&Date.now()-d.em>(id[0]==='~'?8000:4000))dados.delete(id)};
   // se a rede está lenta, pula o envio em vez de acumular posições velhas
   const enviar=(c,m)=>{if(c.open&&!(c.dataChannel&&c.dataChannel.bufferedAmount>65536))c.send(m)};
-  let difundido=0,agendado=0;
+  const publicar=(r,t,m)=>{if(r.connected&&!(r.stream&&r.stream.socket&&r.stream.socket.bufferedAmount>65536))r.publish(TOPO+t,JSON.stringify(m))};
+  const esperar=(f,ms)=>tempos.push(setTimeout(()=>{if(!fim)f()},ms));
+  let difundido=0,agendado=0,retransmitido=0;
   const difundir=()=>{const falta=33-(Date.now()-difundido);if(falta>0){if(!agendado)agendado=setTimeout(()=>{agendado=0;difundir()},falta);return}
-    difundido=Date.now();limpar();montar();const todos=[...dados].map(([id,d])=>[id,d.p]);conexoes.forEach(c=>enviar(c,todos))};
-  // mantém a sala viva mesmo com o jogo parado ou em menus
-  setInterval(()=>{if(!meuId)return;const m=dados.get(meuId);if(m)m.em=Date.now();if(souDono)difundir();else conexoes.forEach(c=>enviar(c,meu))},500);
+    difundido=Date.now();limpar();montar();const todos=[...dados].map(([id,d])=>[id,d.p]);conexoes.forEach(c=>enviar(c,todos));
+    // pelo servidor vai com menos frequência, e só se alguém estiver usando esse caminho
+    if(Date.now()-retransmitido>=80&&[...dados.keys()].some(i=>i[0]==='~')){retransmitido=Date.now();redes.forEach(r=>{if(r.usada)publicar(r,'todos',todos)})}};
+  const mandarMeu=urgente=>{
+    if(souDono){difundir();return}
+    if(modo==='direto'){if(urgente||Date.now()-ultimo>=33){ultimo=Date.now();conexoes.forEach(c=>enviar(c,meu))}}
+    else if(modo==='servidor'&&(urgente||Date.now()-ultimo>=80)){ultimo=Date.now();publicar(redes[redes.length-1],'dono',{id:meuId,p:meu})}
+  };
+  const receber=todos=>{
+    if(!Array.isArray(todos))return;
+    const novos=todos.map(([i,p])=>[i,i===meuId?meu:velho(i,p)?dados.get(i).p:p]);dados.clear();novos.forEach(([i,p])=>dados.set(i,{p,em:Date.now()}));montar();
+  };
   const api={
     peers:()=>lista,
     presence(p){
-      p.sq=++seq;const urgente=p.j===0;meu=p;if(meuId)dados.set(meuId,{p,em:Date.now()});
-      if(urgente||Date.now()-ultimo>=33){
-        ultimo=Date.now();
-        if(souDono)difundir();else conexoes.forEach(c=>enviar(c,meu));
-      }
+      p.sq=++seq;meu=p;if(meuId)dados.set(meuId,{p,em:Date.now()});
+      mandarMeu(p.j===0);
       return Promise.resolve();
     }
   };
-  peer.on('open',id=>{
-    meuId=id;
-    if(souDono){status('Sala criada! Código: '+codigo);pronto(api);return}
-    status('Procurando a sala...');
-    const c=peer.connect(PRE+codigo);
-    const espera=setTimeout(()=>status('Não conectou. Confira o código ou troque de rede (Wi-Fi).'),12000);
-    c.on('open',()=>{clearTimeout(espera);conexoes.add(c);status('Conectado!');pronto(api)});
-    c.on('data',todos=>{
-      if(!Array.isArray(todos))return;
-      const novos=todos.map(([i,p])=>[i,i===meuId?meu:velho(i,p)?dados.get(i).p:p]);dados.clear();novos.forEach(([i,p])=>dados.set(i,{p,em:Date.now()}));montar();
+  // mantém a sala viva mesmo com o jogo parado ou em menus
+  const pulso=setInterval(()=>{
+    if(!feito)return;const m=dados.get(meuId);if(m)m.em=Date.now();mandarMeu(true);
+    if(modo==='servidor'&&Date.now()-ouvido>8000){feito=false;dados.clear();montar();status('A sala fechou ou a internet caiu.')}
+  },500);
+  const fechar=()=>{fim=true;clearInterval(pulso);tempos.forEach(clearTimeout);peer&&peer.destroy();redes.forEach(r=>r.end(true))};
+  const falhar=t=>{if(fim||feito)return;fechar();status(t)};
+  const conectou=(por,texto)=>{if(feito||fim)return false;feito=true;modo=por;ouvido=Date.now();status(texto);pronto(api);return true};
+  const abrirRede=url=>{const r=window.mqtt.connect(url,{clean:true,connectTimeout:6000,reconnectPeriod:2000,keepalive:30});redes.push(r);r.on('error',()=>{});return r};
+  const ler=m=>{try{return JSON.parse(m.toString())}catch(e){return null}};
+
+  if(souDono){
+    meuId='dono-'+codigo;
+    const abriu=()=>conectou('dono','Sala criada! Código: '+codigo);
+    if(window.Peer){
+      peer=new window.Peer(PRE+codigo,window.PEER_OPCOES);
+      peer.on('open',abriu);
+      peer.on('connection',c=>{
+        c.on('open',()=>conexoes.add(c));
+        c.on('data',p=>{if(p&&typeof p==='object'&&!velho(c.peer,p)){dados.set(c.peer,{p,em:Date.now()});difundir()}});
+        c.on('close',()=>{conexoes.delete(c);dados.delete(c.peer);difundir()});
+      });
+      peer.on('error',e=>{if(e.type==='unavailable-id')falhar('Código em uso, tente criar de novo.')});
+      peer.on('disconnected',()=>{if(!fim)esperar(()=>{if(!peer.destroyed&&peer.disconnected)peer.reconnect()},3000)});
+    }
+    if(window.mqtt)SERVIDORES.forEach(url=>{
+      const r=abrirRede(url);
+      r.on('connect',()=>{r.subscribe(TOPO+'dono',()=>abriu())});
+      r.on('message',(t,m)=>{
+        const x=ler(m);if(!x||typeof x.id!=='string'||x.id[0]!=='~')return;
+        r.usada=true;
+        if(x.ola){publicar(r,x.id,{ok:1});return}
+        if(x.p&&typeof x.p==='object'&&!velho(x.id,x.p)){dados.set(x.id,{p:x.p,em:Date.now()});difundir()}
+      });
     });
-    c.on('close',()=>{conexoes.clear();dados.clear();montar();status('A sala fechou.')});
+    return fechar;
+  }
+
+  let tentouServidor=false;
+  const peloServidor=i=>{
+    if(feito||fim)return;
+    if(!window.mqtt||i>=SERVIDORES.length){falhar('Não achei essa sala. Confira o código e se quem criou está com o jogo aberto.');return}
+    status('Tentando pelo servidor...');
+    meuId=meuId&&meuId[0]==='~'?meuId:'~'+Math.random().toString(36).slice(2,10);
+    const r=abrirRede(SERVIDORES[i]);let ola=0,desisti=false;
+    r.on('connect',()=>{
+      r.subscribe([TOPO+meuId,TOPO+'todos'],()=>{clearInterval(ola);const chamar=()=>publicar(r,'dono',{id:meuId,ola:1});chamar();ola=setInterval(()=>{feito||desisti||fim?clearInterval(ola):chamar()},1000)});
+    });
+    r.on('message',(t,m)=>{
+      if(desisti||fim)return;const x=ler(m);if(!x)return;
+      if(t===TOPO+meuId){if(x.ok)conectou('servidor','Conectado pelo servidor!')}
+      else if(feito){ouvido=Date.now();receber(x)}
+    });
+    esperar(()=>{if(!feito){desisti=true;clearInterval(ola);r.end(true);redes.splice(redes.indexOf(r),1);peloServidor(i+1)}},7000);
+  };
+  const desistirDireto=()=>{if(tentouServidor||feito||fim)return;tentouServidor=true;peer&&peer.destroy();peer=null;conexoes.clear();peloServidor(0)};
+  if(!window.Peer){desistirDireto();return fechar}
+  peer=new window.Peer(window.PEER_OPCOES);
+  peer.on('open',id=>{
+    if(tentouServidor||fim)return;
+    meuId=id;status('Procurando a sala...');
+    const c=peer.connect(PRE+codigo);
+    c.on('open',()=>{if(tentouServidor||fim)return;conexoes.add(c);conectou('direto','Conectado!')});
+    c.on('data',receber);
+    c.on('close',()=>{if(modo!=='direto'||fim)return;feito=false;conexoes.clear();dados.clear();montar();status('A sala fechou.')});
   });
-  if(souDono)peer.on('connection',c=>{
-    c.on('open',()=>conexoes.add(c));
-    c.on('data',p=>{if(p&&typeof p==='object'&&!velho(c.peer,p)){dados.set(c.peer,{p,em:Date.now()});difundir()}});
-    c.on('close',()=>{conexoes.delete(c);dados.delete(c.peer);difundir()});
-  });
-  peer.on('error',e=>status(e.type==='peer-unavailable'?'Não achei essa sala. Confira o código.':e.type==='unavailable-id'?'Código em uso, tente criar de novo.':'Erro de conexão: '+e.type));
+  peer.on('error',()=>desistirDireto());
+  esperar(desistirDireto,6000);
+  return fechar;
 }
 document.addEventListener('visibilitychange',()=>{if(sala&&document.hidden)sala.presence({j:0}).catch(()=>{})});
 const jogadores=()=>sala?sala.peers().filter(p=>p.presence.j===1&&num(p.presence.x)&&num(p.presence.z)&&num(p.presence.t)):[];
@@ -1107,10 +1167,12 @@ $('jogar').onclick=()=>{
 };
 const aviso=t=>{$('status').textContent=t};
 const liberar=v=>{$('criar').disabled=$('entrar').disabled=!v};
+let fecharTentativa=null,limiteTentativa=0;
 function conectar(codigo,souDono){
   dono=souDono;aviso('Conectando...');liberar(false);
-  setTimeout(()=>{if(!sala){aviso('Não respondeu. Atualize a página ou troque de rede.');liberar(true)}},15000);
-  criarSala(codigo,souDono,t=>{aviso(t);if(/Não|Erro|uso/.test(t))liberar(true)},api=>{sala=api;salaCodigo=codigo;if(!jogando)$('jogar').click()});
+  clearTimeout(limiteTentativa);fecharTentativa&&fecharTentativa();
+  limiteTentativa=setTimeout(()=>{if(!sala){fecharTentativa&&fecharTentativa();aviso('Não respondeu. Atualize a página ou troque de rede.');liberar(true)}},25000);
+  fecharTentativa=criarSala(codigo,souDono,t=>{aviso(t);if(/Não|Erro|uso/.test(t)){clearTimeout(limiteTentativa);liberar(true)}},api=>{clearTimeout(limiteTentativa);sala=api;salaCodigo=codigo;if(!jogando)$('jogar').click()});
 }
 $('criar').onclick=()=>conectar(String(10000+Math.floor(Math.random()*90000)),true);
 $('entrar').onclick=()=>{const c=$('codigo').value.trim();if(c.length===5)conectar(c,false);else aviso('O código tem 5 números.')};
@@ -3992,8 +4054,7 @@ const V={
    const lad=new THREE.Vector3(ate.z-de.z,0,de.x-ate.x).normalize();anima(g,.6,(k,t)=>{const s=Math.sin(k*Math.PI);g.position.lerpVectors(de,ate,k).addScaledVector(lad,s*2*lado);g.position.y+=s*1.5*lado;R.forEach((o,i)=>o.rotation.set(t*12+i*1.6,t*8,0));if(t>u){u=t+.06;voam(g.position.clone(),c,3,1,0,.08,'bola',.3)}});V.sumir(de,c)})},
  espelho(){const g=grupo(),m=tinta(0xbfe4ff,.38),b=tinta(0xffffff,.95),L=[...Array(7)].map((_,i)=>{const h=grupo();peca(h,'hex',m,0,0,0,.55);const a=peca(h,'aro',b,0,0,0,.55,.55,.2);peca(h,'caixa',b,-.1,.1,.01,.06,.55,.01).rotation.z=-.7;g.add(h);return h});
   anima(g,Infinity,(k,t)=>{g.position.copy(euP(0));L.forEach((h,i)=>{const a=i*.898+t*.9;h.position.set(Math.sin(a)*1.35,1.2+(i%2)*.25+Math.sin(t*2+i)*.08,Math.cos(a)*1.35);h.rotation.y=a})});return g},
- guarda(cor){const g=grupo(),m=tinta(cor,.9),w=tinta(0xffffff,.95),o=[...Array(3)].map(()=>{const e=grupo();peca(e,'bola',w,0,0,0,.15);peca(e,'bola',m,0,0,.11,.07);const a=peca(e,'aro',m,0,0,0,.2);g.add(e);return e});
-  anima(g,Infinity,(k,t)=>{g.position.copy(euP(0));o.forEach((e,i)=>{const a=i*2.094+t*2.2;e.position.set(Math.sin(a)*1.1,1.9+Math.sin(t*3+i)*.15,Math.cos(a)*1.1);e.rotation.y=a})});return g},
+ guarda(cor){return grupo()}, // sem bolas em volta: a defesa continua igual
  livro(cor=0x8a1a2a){const g=grupo(),capa=new THREE.MeshLambertMaterial({color:cor}),papel=tinta(0xfff6dc,.98),linha=tinta(0x3a2a2a,.9),lados=[-1,1].map(s=>{const h=grupo();peca(h,'caixa',capa,s*.36,0,-.04,.72,.95,.05);peca(h,'folha',papel,s*.34,0,0,.64,.85,1);for(let i=0;i<6;i++)peca(h,'caixa',linha,s*.34,.3-i*.12,.01,.46,.03,.01);h.rotation.y=-s*.35;g.add(h);return h});
   const vira=grupo();peca(vira,'folha',papel,.32,0,.03,.62,.83,1);g.add(vira);
   anima(g,1.8,(k,t)=>{g.position.copy(euP(1.7));g.position.x-=Math.sin(yaw)*.9;g.position.z-=Math.cos(yaw)*.9;g.rotation.order='YXZ';g.rotation.set(-.35,yaw,0);g.scale.setScalar(limita(t*5)*(1-limita((k-.85)*6)));vira.rotation.y=-((t*3)%1)*Math.PI})},
@@ -4306,7 +4367,6 @@ window.nenOutro=(o,q,id)=>{const d=q.nen;if(!d||!Array.isArray(d.ev))return;
   const lig=d.fi||[],chave=JSON.stringify(lig);
   if(o.fiChave!==chave){o.fiChave=chave;o.fi.forEach(tirarEfeito);o.fi.clear();const a=()=>({x:o.g.position.x,z:o.g.position.z,yaw:o.g.rotation.y-Math.PI,alt:0});
     const ant=ancora;ancora=a;como(a,()=>lig.forEach(([cor,au,re],i)=>{if(au)o.fi.set('g'+i,V.guarda(cor));if(re)o.fi.set('e'+i,V.espelho())}));ancora=ant}
-  if(lig.length&&performance.now()>(o.brilho||0)){o.brilho=performance.now()+90;const an=Math.random()*6.283;orbe(pos(o.g.position.x+Math.cos(an)*.6,o.g.position.z+Math.sin(an)*.6,Math.random()*2.2),lig[0][0])}
   // controlados do amigo
   const ate=performance.now()+700;(d.al||[]).forEach(([i,x,z,r,t,tx,tz])=>{const b=bichos[i];if(b&&!(b.aliado>0))b.remoto={ate,x,z,r};const a=bichos[t];if(a&&!(a.aliado>0))a.remoto={ate,x:tx,z:tz,r:a.g.rotation.y}})};
 function tirarEfeito(g){const e=efeitos.find(x=>x[0]===g);if(e){e[1]=-1;e[2]=null}cena.remove(g)}
